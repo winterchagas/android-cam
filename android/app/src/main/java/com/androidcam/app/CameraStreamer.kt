@@ -6,6 +6,7 @@ import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -92,6 +93,8 @@ class CameraStreamer(
     @Volatile private var activeCodec = if (hardwareHevcSupported) VideoCodec.HEVC else VideoCodec.H264
     @Volatile private var activeBitrateBps = defaultBitrateFor(1920, 1080, DEFAULT_FPS, activeCodec)
     @Volatile private var activeFpsRange: Range<Int>? = null
+    @Volatile private var useHighSpeedSession = false
+    @Volatile private var highSpeedFailed = false
 
     // Client demand
     @Volatile private var demand = ClientDemand(0, 0, 0)
@@ -251,6 +254,7 @@ class CameraStreamer(
             }
             torchEnabled = false
             zoomRatio = 1f
+            highSpeedFailed = false
             StreamStore.update {
                 it.copy(
                     lensFacingBack = lensFacing == CameraCharacteristics.LENS_FACING_BACK,
@@ -288,6 +292,7 @@ class CameraStreamer(
         cameraHandler.post {
             if (targetHeight == normalized) return@post
             targetHeight = normalized
+            highSpeedFailed = false
             customBitrateBps = 0
             StreamStore.update { it.copy(height = normalized) }
             stopEncoderAndReaderLocked()
@@ -300,6 +305,7 @@ class CameraStreamer(
         cameraHandler.post {
             if (targetFps == normalized) return@post
             targetFps = normalized
+            highSpeedFailed = false
             StreamStore.update { it.copy(targetFps = normalized) }
             stopEncoderAndReaderLocked()
             reconfigurePipelineLocked()
@@ -396,7 +402,8 @@ class CameraStreamer(
         val chars = characteristics ?: return
 
         val chosenSize = pickCaptureSize(chars, targetHeight)
-        val chosenFpsRange = pickFpsRange(chars, chosenSize, targetFps)
+        val (chosenFpsRange, wantHighSpeed) = pickFpsConfig(chars, chosenSize, targetFps)
+        val useHs = wantHighSpeed && !highSpeedFailed && !wantJpeg
         val effectiveFps = minOf(targetFps, chosenFpsRange?.upper ?: 30)
         val codecForRate = wantVideoCodec ?: (if (preferHevc) VideoCodec.HEVC else VideoCodec.H264)
         val bitrate = if (customBitrateBps > 0) {
@@ -411,6 +418,7 @@ class CameraStreamer(
         activeCodec = codecForRate
         activeBitrateBps = bitrate
         activeFpsRange = chosenFpsRange
+        useHighSpeedSession = useHs
         updateRotationDegrees()
 
         val sizeLabel = "${chosenSize.width}x${chosenSize.height}"
@@ -425,7 +433,7 @@ class CameraStreamer(
                 error = null,
             )
         }
-        val chosenPreviewSize = pickPreviewSize(chars, chosenSize)
+        val chosenPreviewSize = if (useHs) chosenSize else pickPreviewSize(chars, chosenSize)
         previewSizeCallback?.invoke(chosenPreviewSize.width, chosenPreviewSize.height)
 
         // Manage zero-copy hardware video encoder (HEVC or H.264)
@@ -534,10 +542,11 @@ class CameraStreamer(
             return
         }
 
-        // Skip redundant session teardown if exact same surfaces are already configured
+        // Skip redundant session teardown if exact same surfaces and FPS mode are already configured
         val sameTargets = captureSession != null &&
             configuredTargets.size == targets.size &&
-            configuredTargets.indices.all { configuredTargets[it] === targets[it] }
+            configuredTargets.indices.all { configuredTargets[it] === targets[it] } &&
+            ((captureSession is CameraConstrainedHighSpeedCaptureSession) == useHighSpeedSession)
         if (sameTargets) {
             applyRepeatingRequestLocked()
             encoder?.requestSyncFrame()
@@ -551,7 +560,17 @@ class CameraStreamer(
     private fun createCaptureSessionLocked(cam: CameraDevice, targets: List<Surface>) {
         closeSessionLocked()
         val gen = ++sessionGeneration
+        val useHs = useHighSpeedSession && targets.size <= 2
         configuredTargets = targets.toList()
+        val chars = characteristics
+        val availRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.joinToString(",") { "${it.lower}-${it.upper}" } ?: "none"
+        Log.i(
+            TAG,
+            "Creating Camera2 session: cam=$activeCameraId size=${captureWidth}x$captureHeight " +
+                "fpsRange=$activeFpsRange highSpeed=$useHs targets=${targets.size} avail=[$availRanges]",
+        )
+
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 if (isShutdown.get() || cameraDevice !== cam || gen != sessionGeneration) {
@@ -566,6 +585,13 @@ class CameraStreamer(
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != sessionGeneration) return
                 configuredTargets = emptyList()
+                if (useHs) {
+                    Log.w(TAG, "High-speed session configure failed; retrying REGULAR session")
+                    highSpeedFailed = true
+                    useHighSpeedSession = false
+                    reconfigurePipelineLocked()
+                    return
+                }
                 Log.e(TAG, "CameraCaptureSession configure failed for ${targets.size} targets")
                 StreamStore.update { it.copy(error = "Camera session config failed") }
             }
@@ -574,19 +600,90 @@ class CameraStreamer(
         try {
             if (Build.VERSION.SDK_INT >= 28) {
                 val configs = targets.map { OutputConfiguration(it) }
+                val sessionType = if (useHs) {
+                    SessionConfiguration.SESSION_HIGH_SPEED
+                } else {
+                    SessionConfiguration.SESSION_REGULAR
+                }
                 val sessionConfig = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
+                    sessionType,
                     configs,
                     cameraExecutor,
                     callback,
                 )
+                // Critical for Samsung/Qualcomm 60fps: pass CONTROL_AE_TARGET_FPS_RANGE in
+                // sessionParameters so the HAL selects the 60fps sensor mode during stream setup!
+                buildSessionParameters(cam, chars)?.let { params ->
+                    sessionConfig.sessionParameters = params
+                }
                 cam.createCaptureSession(sessionConfig)
+            } else if (useHs) {
+                cam.createConstrainedHighSpeedCaptureSession(targets, callback, cameraHandler)
             } else {
                 cam.createCaptureSession(targets, callback, cameraHandler)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "createCaptureSession threw", e)
-            StreamStore.update { it.copy(error = e.message) }
+            Log.e(TAG, "createCaptureSession threw (hs=$useHs)", e)
+            if (useHs) {
+                highSpeedFailed = true
+                useHighSpeedSession = false
+                reconfigurePipelineLocked()
+            } else {
+                StreamStore.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    private fun buildSessionParameters(cam: CameraDevice, chars: CameraCharacteristics?): CaptureRequest? {
+        if (chars == null) return null
+        return try {
+            val template = if (encoder != null || imageReader != null) {
+                CameraDevice.TEMPLATE_RECORD
+            } else {
+                CameraDevice.TEMPLATE_PREVIEW
+            }
+            val b = cam.createCaptureRequest(template)
+            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            activeFpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            applyStabilization(b, chars)
+            applyZoom(b)
+            b.build()
+        } catch (e: Exception) {
+            Log.w(TAG, "buildSessionParameters skipped: ${e.message}")
+            null
+        }
+    }
+
+    private fun applyStabilization(builder: CaptureRequest.Builder, chars: CameraCharacteristics) {
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+        // Always prefer mechanical OIS (0 FPS penalty). Disable EIS at 60fps because EIS forces
+        // 30fps on many Samsung/Qualcomm Camera2 HALs.
+        if (oisModes != null && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
+            )
+            if (eisModes != null && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                )
+            }
+        } else if (activeFps <= 30 && eisModes != null &&
+            eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+        ) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON,
+            )
+        } else if (eisModes != null && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+            )
         }
     }
 
@@ -630,19 +727,7 @@ class CameraStreamer(
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             }
 
-            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-            val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-            if (oisModes != null && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
-                builder.set(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON,
-                )
-            } else if (eisModes != null && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON,
-                )
-            }
+            applyStabilization(builder, chars)
 
             val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             if (edgeModes != null && edgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
@@ -661,7 +746,13 @@ class CameraStreamer(
             }
 
             applyZoom(builder)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            val request = builder.build()
+            if (session is CameraConstrainedHighSpeedCaptureSession) {
+                val burst = session.createHighSpeedRequestList(request)
+                session.setRepeatingBurst(burst, null, cameraHandler)
+            } else {
+                session.setRepeatingRequest(request, null, cameraHandler)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "setRepeatingRequest failed: ${e.message}")
         }
@@ -806,27 +897,49 @@ class CameraStreamer(
         } ?: captureSize
     }
 
-    private fun pickFpsRange(
+    private fun pickFpsConfig(
         chars: CameraCharacteristics,
         size: Size,
         desiredFps: Int,
-    ): Range<Int>? {
+    ): Pair<Range<Int>?, Boolean> {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?: return null
-        if (ranges.isEmpty()) return null
-
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val minDurNs = map?.getOutputMinFrameDuration(MediaCodec::class.java, size) ?: 0L
-        val maxSupportedFps = if (minDurNs > 0L) (1_000_000_000L / minDurNs).toInt() else desiredFps
-        val cap = minOf(desiredFps, maxSupportedFps.coerceAtLeast(24))
 
+        if (desiredFps >= 50) {
+            // 1) Prefer fixed [60, 60] (or highest-floor >=60 range) in regular AE ranges.
+            //    Do NOT clamp via getOutputMinFrameDuration: Samsung/Qualcomm HALs often report
+            //    33.3ms there even when 60fps works natively via SessionConfiguration.sessionParameters.
+            if (ranges != null && ranges.isNotEmpty()) {
+                val at60 = ranges.filter { it.upper in 58..65 }
+                if (at60.isNotEmpty()) {
+                    // Strongly prefer fixed [60, 60] over variable [30, 60] so indoor lighting stays at 60fps
+                    val picked = at60.maxByOrNull { it.lower * 100 - abs(it.upper - 60) }
+                    return picked to false
+                }
+            }
+
+            // 2) Fallback: check Camera2 High-Speed Video ranges (for devices that only expose 60fps in HS mode)
+            if (map != null) {
+                try {
+                    val hsRanges = map.getHighSpeedVideoFpsRangesFor(size)
+                    val hs60 = hsRanges?.filter { it.upper in 58..65 }
+                    if (!hs60.isNullOrEmpty()) {
+                        val picked = hs60.maxByOrNull { it.lower * 100 - abs(it.upper - 60) }
+                        return picked to true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (ranges == null || ranges.isEmpty()) return null to false
+        val cap = desiredFps.coerceAtMost(30)
         val withinCap = ranges.filter { it.upper <= cap + 2 }
         val pool = withinCap.ifEmpty { ranges.toList() }
-        return pool.minByOrNull { r ->
-            val upperPenalty = abs(r.upper - cap) * 100
-            val lowerPenalty = abs(r.lower - cap) * 2
-            upperPenalty + lowerPenalty
+        val picked = pool.minByOrNull { r ->
+            abs(r.upper - cap) * 100 + abs(r.lower - cap) * 2
         }
+        return picked to false
     }
 
     private fun closeSessionLocked() {
