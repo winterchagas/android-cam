@@ -59,6 +59,9 @@ class CameraStreamer(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var activeCameraId: String? = null
+    private var openingCameraId: String? = null
+    private var sessionGeneration = 0
+    private var configuredTargets: List<Surface> = emptyList()
     private var characteristics: CameraCharacteristics? = null
     private var sensorOrientation = 90
     private var activeArraySize: Rect? = null
@@ -340,15 +343,19 @@ class CameraStreamer(
         }
 
         if (cameraDevice == null || activeCameraId != desiredCamId) {
+            // Avoid duplicate parallel openCamera calls while an open is already in flight
+            if (openingCameraId == desiredCamId) return
             closePipelineAndCameraLocked()
+            openingCameraId = desiredCamId
             loadCharacteristicsLocked(desiredCamId)
             try {
                 cameraManager.openCamera(desiredCamId, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (isShutdown.get()) {
+                        if (isShutdown.get() || openingCameraId != desiredCamId) {
                             camera.close()
                             return
                         }
+                        openingCameraId = null
                         cameraDevice = camera
                         activeCameraId = desiredCamId
                         StreamStore.update { it.copy(error = null) }
@@ -357,23 +364,28 @@ class CameraStreamer(
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
+                        if (openingCameraId == desiredCamId) openingCameraId = null
                         if (cameraDevice === camera) {
                             cameraDevice = null
                             captureSession = null
+                            configuredTargets = emptyList()
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         Log.e(TAG, "CameraDevice error=$error")
                         camera.close()
+                        if (openingCameraId == desiredCamId) openingCameraId = null
                         if (cameraDevice === camera) {
                             cameraDevice = null
                             captureSession = null
+                            configuredTargets = emptyList()
                         }
                         StreamStore.update { it.copy(error = "Camera error $error") }
                     }
                 }, cameraHandler)
             } catch (e: Exception) {
+                openingCameraId = null
                 Log.e(TAG, "openCamera failed", e)
                 StreamStore.update { it.copy(error = e.message) }
             }
@@ -522,16 +534,27 @@ class CameraStreamer(
             return
         }
 
-        createCaptureSessionLocked(cam, targets)
+        // Skip redundant session teardown if exact same surfaces are already configured
+        val sameTargets = captureSession != null &&
+            configuredTargets.size == targets.size &&
+            configuredTargets.indices.all { configuredTargets[it] === targets[it] }
+        if (sameTargets) {
+            applyRepeatingRequestLocked()
+            encoder?.requestSyncFrame()
+        } else {
+            createCaptureSessionLocked(cam, targets)
+        }
         tcp?.broadcastJson(buildStreamInfoJson())
     }
 
     @Suppress("DEPRECATION")
     private fun createCaptureSessionLocked(cam: CameraDevice, targets: List<Surface>) {
         closeSessionLocked()
+        val gen = ++sessionGeneration
+        configuredTargets = targets.toList()
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
-                if (isShutdown.get() || cameraDevice !== cam) {
+                if (isShutdown.get() || cameraDevice !== cam || gen != sessionGeneration) {
                     try { session.close() } catch (_: Exception) {}
                     return
                 }
@@ -541,6 +564,8 @@ class CameraStreamer(
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (gen != sessionGeneration) return
+                configuredTargets = emptyList()
                 Log.e(TAG, "CameraCaptureSession configure failed for ${targets.size} targets")
                 StreamStore.update { it.copy(error = "Camera session config failed") }
             }
@@ -805,6 +830,8 @@ class CameraStreamer(
     }
 
     private fun closeSessionLocked() {
+        sessionGeneration++
+        configuredTargets = emptyList()
         val s = captureSession
         captureSession = null
         if (s != null) {
@@ -832,6 +859,7 @@ class CameraStreamer(
     }
 
     private fun closePipelineAndCameraLocked() {
+        openingCameraId = null
         closeSessionLocked()
         stopEncoderLocked()
         stopImageReaderLocked()
