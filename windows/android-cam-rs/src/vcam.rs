@@ -17,8 +17,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-const UNITY_FILTER_64: &[u8] = include_bytes!("../../AndroidCam/native/UnityCaptureFilter64.dll");
-const UNITY_FILTER_32: &[u8] = include_bytes!("../../AndroidCam/native/UnityCaptureFilter32.dll");
+const UNITY_FILTER_64: &[u8] = include_bytes!("../native/UnityCaptureFilter64.dll");
+const UNITY_FILTER_32: &[u8] = include_bytes!("../native/UnityCaptureFilter32.dll");
 
 const HEADER_BYTES: usize = 32;
 const FORMAT_UINT8: i32 = 0;

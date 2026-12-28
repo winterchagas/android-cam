@@ -9,15 +9,9 @@ android/*.iml
 android/captures/
 android/.cxx/
 
-# Windows
-windows/AndroidCam/bin/
-windows/AndroidCam/obj/
+# Windows (Rust)
 windows/android-cam-rs/target/
 windows/dist/
-
-# Python cache
-__pycache__/
-*.pyc
 
 # OS
 Thumbs.db
