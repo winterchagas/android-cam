@@ -1,0 +1,4 @@
+Unity Capture DirectShow filter (MIT)
+Copyright (c) 2018 Bernhard Schelling
+Based on UnityCam, Copyright (c) 2016 MHD Yamen Saraiji
+https://github.com/schellingb/UnityCapture

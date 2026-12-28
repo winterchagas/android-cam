@@ -1,0 +1,13 @@
+AndroidCam — two files
+
+1. AndroidCam.apk
+   - Copy to any Android phone (8.0 or newer)
+   - Open the file → Install
+   - If blocked: Settings → allow Install unknown apps for Files or Chrome
+   - Open AndroidCam, grant camera
+   - USB cable into the PC → tap USB tethering → turn it ON
+
+2. AndroidCam.exe
+   - Copy to any Windows 10 or 11 PC and double-click
+   - First time on a new PC: allow administrator so the AndroidCam camera can be installed
+   - After the preview appears: Zoom/Teams → Camera → AndroidCam

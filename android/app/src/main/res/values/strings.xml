@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">AndroidCam</string>
+    <string name="channel_name">Streaming</string>
+    <string name="channel_desc">Keeps the webcam stream running</string>
+    <string name="notification_title">AndroidCam is streaming</string>
+    <string name="notification_text">TCP 4747 · HTTP 8080</string>
+</resources>
